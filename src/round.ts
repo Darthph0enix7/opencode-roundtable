@@ -4,9 +4,15 @@
 // has its own `prompt` in opencode.jsonc → OpenCode prepends it as the system
 // message at inference time. We only send the round-specific user message.
 
-import type { OpencodeClient } from "@opencode-ai/sdk";
 import type { RoundtableConfig, DebaterResponse, DebaterDef } from "./types.js";
 import { DEBATERS, estimateTokens, withTimeout } from "./types.js";
+import {
+  deleteSessionSafely,
+  formatSessionError,
+  isAbortError,
+  isContextOverflowError,
+  type SessionClient,
+} from "./session-client.js";
 import {
   ROUND_1_DEBATER_INSTRUCTION,
   ROUND_N_DEBATER_INSTRUCTION,
@@ -20,7 +26,6 @@ interface RoundContext {
   round: number;
   config: RoundtableConfig;
   runningBrief: string;
-  directory: string;
   lastRoundResponses: DebaterResponse[] | null;
 }
 
@@ -59,38 +64,11 @@ export function buildDebaterPrompt(def: DebaterDef, ctx: RoundContext): string {
 
 // ── Spawn a single debater ──────────────────────────────────────────────────
 
-/**
- * Delete a session robustly. On abort the session store may still be flushing
- * the interrupted generation — the first delete can fail with the session
- * still listed. Retry a few times with backoff and log the final failure so
- * broken leftover sessions stop happening silently.
- */
-async function deleteSessionSafely(
-  client: OpencodeClient,
-  id: string,
-): Promise<void> {
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      const res = await client.session.delete({ path: { id } });
-      if (!res.error) return;
-      if (attempt === 3) {
-        console.error(`[roundtable] FAILED to delete session ${id} after 3 attempts: ${JSON.stringify(res.error)}\n`);
-      }
-    } catch (e) {
-      if (attempt === 3) {
-        console.error(`[roundtable] FAILED to delete session ${id}: ${e instanceof Error ? e.message : String(e)}\n`);
-      }
-    }
-    await new Promise((r) => setTimeout(r, 400 * attempt));
-  }
-}
-
 export async function spawnDebater(
-  client: OpencodeClient,
+  client: SessionClient,
   def: DebaterDef,
   prompt: string,
   config: RoundtableConfig,
-  directory: string,
   poolSessionId?: string,
   abortSignal?: AbortSignal,
 ): Promise<DebaterResponse> {
@@ -109,54 +87,37 @@ export async function spawnDebater(
       let sessionId: string | undefined = poolSessionId;
       let createdHere = false;
       if (!sessionId) {
-        const createResult = await client.session.create({
-          query: { directory },
-          
-        });
-        if (createResult.error) {
-          lastError = `create: ${JSON.stringify(createResult.error)}`;
+        try {
+          sessionId = await client.createSession();
+          createdHere = true;
+        } catch (e) {
+          lastError = `create: ${e instanceof Error ? e.message : String(e)}`;
           continue;
         }
-        sessionId = createResult.data.id;
-        createdHere = true;
       }
 
       try {
         const promptResult = await withTimeout(
-          client.session.prompt({
-            path: { id: sessionId },
-            body: {
-              agent: def.name,  // OpenCode uses def.name's agent prompt as system message
-              parts: [{ type: "text", text: effectivePrompt }],
-            },
+          client.promptAgent({
+            sessionId,
+            agent: def.name,  // OpenCode uses def.name's agent prompt as system message
+            prompt: effectivePrompt,
           }),
           config.perAgentTimeout,
           "debater prompt",
         );
 
         if (promptResult.error) {
-          lastError = `prompt: ${JSON.stringify(promptResult.error)}`;
-          if (/abort|cancel|interrupt/i.test(lastError)) break;  // never retry after an abort
+          lastError = formatSessionError(promptResult.error);
+          if (isContextOverflowError(promptResult.error)) break;
+          if (isAbortError(lastError)) break;  // never retry after an abort
           continue;
         }
 
-        const { info, parts } = promptResult.data;
-
-        if (info.error) {
-          lastError = info.error.name ?? "message_error";
-          if (info.error.name === "context_overflow") break;
-          if (/abort|cancel|interrupt/i.test(lastError)) break;  // never retry after an abort
-          continue;
-        }
-
-        const text = parts
-          .filter((p: { type: string }) => p.type === "text")
-          .map((p: { text?: string }) => p.text ?? "")
-          .join("");
-
+        const text = promptResult.text;
         const tokens = {
-          input:  info.tokens?.input  ?? estimateTokens(effectivePrompt),
-          output: info.tokens?.output ?? estimateTokens(text),
+          input:  promptResult.tokens?.input  ?? estimateTokens(effectivePrompt),
+          output: promptResult.tokens?.output ?? estimateTokens(text),
         };
 
         if (tokens.output < config.debaterMinTokens) {
@@ -175,7 +136,7 @@ export async function spawnDebater(
         // Delete only sessions WE created. Pool sessions are owned by the
         // loop (deleted there in a finally block after the debate ends).
         if (createdHere) {
-          await deleteSessionSafely(client, sessionId);
+          await deleteSessionSafely(client, sessionId, "roundtable");
         }
       }
     } catch (e: unknown) {
@@ -196,7 +157,7 @@ export async function spawnDebater(
 // ── Run one full round ──────────────────────────────────────────────────────
 
 export async function runRound(
-  client: OpencodeClient,
+  client: SessionClient,
   config: RoundtableConfig,
   ctx: RoundContext,
   sessionPool?: Record<string, string>,
@@ -209,7 +170,7 @@ export async function runRound(
 
   return await Promise.all(
     prompts.map(({ def, prompt }) =>
-      spawnDebater(client, def, prompt, config, ctx.directory, sessionPool?.[def.name], abortSignal)
+      spawnDebater(client, def, prompt, config, sessionPool?.[def.name], abortSignal)
     )
   );
 }

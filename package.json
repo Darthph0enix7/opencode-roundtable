@@ -20,6 +20,7 @@
   "scripts": {
     "build": "bun build src/index.ts --outdir dist --target node --format esm --external @opencode-ai/plugin --external @opencode-ai/sdk",
     "typecheck": "tsc --noEmit",
+    "test": "bun test",
     "dev": "bun run build --watch"
   },
   "keywords": [
@@ -43,6 +44,8 @@
     "@opencode-ai/sdk": "^1.2.15"
   },
   "devDependencies": {
+    "@opencode/plugin": "2.5.1",
+    "@types/bun": "^1.4.5",
     "typescript": "^5.8.0"
   }
 }

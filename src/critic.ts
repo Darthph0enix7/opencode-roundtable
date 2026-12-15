@@ -3,9 +3,13 @@
 // The critic's system prompt (CRITIC_SYSTEM) is set in the agent config.
 // We only send the per-round / per-final task as a user message.
 
-import type { OpencodeClient } from "@opencode-ai/sdk";
 import type { RoundtableConfig, DebaterResponse, CriticOutput } from "./types.js";
-import { estimateTokens, withTimeout } from "./types.js";
+import { withTimeout } from "./types.js";
+import {
+  deleteSessionSafely,
+  formatSessionError,
+  type SessionClient,
+} from "./session-client.js";
 import {
   CRITIC_SCORING_PROMPT,
   CRITIC_SYNTHESIS_PROMPT,
@@ -22,44 +26,17 @@ interface ScoreContext {
   maxRounds: number;
   consensusHistory: number[];
   responses: DebaterResponse[];
-  directory: string;
-}
-
-/**
- * Delete a session robustly. On abort the session store may still be flushing
- * the interrupted generation — the first delete can fail with the session
- * still listed. Retry a few times with backoff and log the final failure so
- * broken leftover sessions stop happening silently.
- */
-async function deleteSessionSafely(
-  client: OpencodeClient,
-  id: string,
-): Promise<void> {
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      const res = await client.session.delete({ path: { id } });
-      if (!res.error) return;
-      if (attempt === 3) {
-        console.error(`[roundtable] FAILED to delete session ${id} after 3 attempts: ${JSON.stringify(res.error)}\n`);
-      }
-    } catch (e) {
-      if (attempt === 3) {
-        console.error(`[roundtable] FAILED to delete session ${id}: ${e instanceof Error ? e.message : String(e)}\n`);
-      }
-    }
-    await new Promise((r) => setTimeout(r, 400 * attempt));
-  }
 }
 
 let callCriticFailure: string | null = null;
 
 export async function scoreRound(
-  client: OpencodeClient,
+  client: SessionClient,
   config: RoundtableConfig,
   ctx: ScoreContext,
   poolSessionId?: string,
 ): Promise<CriticOutput> {
-  const { query, round, maxRounds, consensusHistory, responses, directory } = ctx;
+  const { query, round, maxRounds, consensusHistory, responses } = ctx;
   callCriticFailure = null;
 
   const transcript = responses
@@ -81,12 +58,12 @@ export async function scoreRound(
 
   // Attempt 1: call critic normally
   let failure: string | null = null;
-  let output = await callCritic(client, config, prompt, directory, poolSessionId);
+  let output = await callCritic(client, config, prompt, poolSessionId);
   if (output) return output;
 
   // Attempt 2: retry with explicit format reminder (low-friction formatting hint)
   const retryPrompt = `${prompt}\n\n---\nREMINDER: Respond with VALID JSON ONLY. No markdown fences, no prose. Schema: { "consensusScore": number, "qualityScore": number, "continueDecision": "STOP" | "CONTINUE", "reasonIfStop": string | null, "runningBrief": string }`;
-  output = await callCritic(client, config, retryPrompt, directory, poolSessionId);
+  output = await callCritic(client, config, retryPrompt, poolSessionId);
   if (output) return output;
 
   // Fall back to heuristic — log WHY so a broken critic model is diagnosable
@@ -101,10 +78,9 @@ export async function scoreRound(
 // ── Call the critic session ─────────────────────────────────────────────────
 
 async function callCritic(
-  client: OpencodeClient,
+  client: SessionClient,
   config: RoundtableConfig,
   prompt: string,
-  directory: string,
   poolSessionId?: string,
 ): Promise<CriticOutput | null> {
   try {
@@ -114,41 +90,32 @@ async function callCritic(
     let sessionId: string | undefined = poolSessionId;
     let createdHere = false;
     if (!sessionId) {
-      const createResult = await client.session.create({
-        query: { directory },
-        
-      });
-      if (createResult.error) return null;
-      sessionId = createResult.data.id;
-      createdHere = true;
+      try {
+        sessionId = await client.createSession();
+        createdHere = true;
+      } catch (e) {
+        callCriticFailure = `create: ${e instanceof Error ? e.message : String(e)}`;
+        return null;
+      }
     }
 
     try {
       const promptResult = await withTimeout(
-        client.session.prompt({
-          path: { id: sessionId },
-          body: {
-            agent: "roundtable-critic",  // OpenCode uses the agent's prompt as system message
-            parts: [{ type: "text", text: prompt }],
-          },
+        client.promptAgent({
+          sessionId,
+          agent: "roundtable-critic",  // OpenCode uses the agent's prompt as system message
+          prompt,
         }),
         config.perAgentTimeout,
         "critic scoring",
       );
 
       if (promptResult.error) {
-        callCriticFailure = `provider error: ${JSON.stringify(promptResult.error).slice(0, 300)}`;
-        return null;
-      }
-      if (promptResult.data.info.error) {
-        callCriticFailure = `message error: ${promptResult.data.info.error.name ?? "unknown"}`;
+        callCriticFailure = formatSessionError(promptResult.error).slice(0, 300);
         return null;
       }
 
-      const text = promptResult.data.parts
-        .filter((p: { type: string }) => p.type === "text")
-        .map((p: { text?: string }) => p.text ?? "")
-        .join("");
+      const text = promptResult.text;
 
       if (!text.trim()) {
         callCriticFailure = "empty response (model returned no text)";
@@ -171,7 +138,7 @@ async function callCritic(
       };
     } finally {
       if (createdHere) {
-        await deleteSessionSafely(client, sessionId);
+        await deleteSessionSafely(client, sessionId, "roundtable");
       }
     }
   } catch {
@@ -239,11 +206,10 @@ interface SynthesisContext {
   fullTranscript: string;
   debaterModels: Record<string, string>;
   criticModel: string;
-  directory: string;
 }
 
 export async function synthesize(
-  client: OpencodeClient,
+  client: SessionClient,
   config: RoundtableConfig,
   ctx: SynthesisContext,
   poolSessionId?: string,
@@ -260,43 +226,33 @@ export async function synthesize(
     let sessionId: string | undefined = poolSessionId;
     let createdHere = false;
     if (!sessionId) {
-      const createResult = await client.session.create({
-        query: { directory: ctx.directory },
-        
-      });
-      if (createResult.error) return `## Council Decision\n\nCritic synthesis failed: session creation error.\n\n${ctx.fullTranscript}`;
-      sessionId = createResult.data.id;
-      createdHere = true;
+      try {
+        sessionId = await client.createSession();
+        createdHere = true;
+      } catch (e) {
+        return `## Council Decision\n\nCritic synthesis failed: session creation error: ${e instanceof Error ? e.message : String(e)}.\n\n${ctx.fullTranscript}`;
+      }
     }
 
     try {
       const promptResult = await withTimeout(
-        client.session.prompt({
-          path: { id: sessionId },
-          body: {
-            agent: "roundtable-critic",
-            parts: [{ type: "text", text: prompt }],
-          },
+        client.promptAgent({
+          sessionId,
+          agent: "roundtable-critic",
+          prompt,
         }),
         config.perAgentTimeout,
         "critic synthesis",
       );
 
       if (promptResult.error) {
-        return `## Council Decision\n\nCritic synthesis failed: ${JSON.stringify(promptResult.error)}.\n\n${ctx.fullTranscript}`;
+        return `## Council Decision\n\nCritic synthesis failed: ${formatSessionError(promptResult.error)}.\n\n${ctx.fullTranscript}`;
       }
 
-      if (promptResult.data.info.error) {
-        return `## Council Decision\n\nCritic synthesis error: ${promptResult.data.info.error.name}.\n\n${ctx.fullTranscript}`;
-      }
-
-      return promptResult.data.parts
-        .filter((p: { type: string }) => p.type === "text")
-        .map((p: { text?: string }) => p.text ?? "")
-        .join("");
+      return promptResult.text;
     } finally {
       if (createdHere) {
-        await deleteSessionSafely(client, sessionId);
+        await deleteSessionSafely(client, sessionId, "roundtable");
       }
     }
   } catch (e) {

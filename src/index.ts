@@ -9,7 +9,6 @@
 // inference time. Runtime spawning only sends round-specific user messages.
 
 import type { PluginInput, PluginOptions, ToolDefinition } from "@opencode-ai/plugin";
-import type { OpencodeClient } from "@opencode-ai/sdk";
 import { loadConfig, DEBATERS, PLUGIN_ID, type RoundtableConfig } from "./types.js";
 import {
   SKEPTIC_SYSTEM,
@@ -20,6 +19,7 @@ import {
 import { handleRoundtable } from "./roundtable.js";
 import { loadChorusConfig, CHORUS_ROLES, CHORUS_CURATOR } from "./chorus/types.js";
 import { handleChorus } from "./chorus/chorus.js";
+import { createV1SessionClient } from "./v1-adapter.js";
 import { z } from "zod";
 
 /// Tool permissions for debate-research agents.
@@ -52,9 +52,8 @@ const RESEARCH_TOOLS = {
 };
 
 async function server(input: PluginInput, options?: PluginOptions) {
-  const client: OpencodeClient = input.client;
   const config = loadConfig(options);
-  const directory = input.directory;
+  const client = createV1SessionClient(input.client, input.directory);
 
   const debaterPrompts: Record<string, string> = {
     "roundtable-skeptic":    SKEPTIC_SYSTEM,
@@ -91,7 +90,7 @@ async function server(input: PluginInput, options?: PluginOptions) {
         maxRounds: args.maxRounds as number | null | undefined,
         hideLimit: args.hideLimit as boolean | undefined,
         debug: args.debug as boolean | undefined,
-      }, directory, abortSignal);
+      }, abortSignal);
     },
   };
 
@@ -110,7 +109,7 @@ async function server(input: PluginInput, options?: PluginOptions) {
         maxRounds: args.maxRounds as number | null | undefined,
         hideLimit: args.hideLimit as boolean | undefined,
         debug: args.debug as boolean | undefined,
-      }, directory, toolCtx?.abort);
+      }, toolCtx?.abort);
     },
   };
 

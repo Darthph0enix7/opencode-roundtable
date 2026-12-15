@@ -1,8 +1,8 @@
 // opencode-roundtable — Public tool handler + result formatting
 
-import type { OpencodeClient } from "@opencode-ai/sdk";
 import type { RoundtableConfig } from "./types.js";
 import { runLoop, type LoopResult } from "./loop.js";
+import type { SessionClient } from "./session-client.js";
 
 export interface RoundtableArgs {
   query: string;
@@ -12,10 +12,9 @@ export interface RoundtableArgs {
 }
 
 export async function handleRoundtable(
-  client: OpencodeClient,
+  client: SessionClient,
   config: RoundtableConfig,
   args: RoundtableArgs,
-  directory: string,
   abortSignal?: AbortSignal,
 ): Promise<string> {
   const effectiveConfig: RoundtableConfig = { ...config };
@@ -27,7 +26,7 @@ export async function handleRoundtable(
   let output = startNote;
 
   try {
-    const result = await runLoop(client, args.query, effectiveConfig, directory, abortSignal);
+    const result = await runLoop(client, args.query, effectiveConfig, abortSignal);
     output += formatResult(result, effectiveConfig.debug);
     return output;
   } catch (e: unknown) {
