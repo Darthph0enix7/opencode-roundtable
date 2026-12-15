@@ -12,7 +12,13 @@
  * context guard.
  */
 
-import type { OpencodeClient } from "@opencode-ai/sdk";
+import type { SessionClient } from "../session-client.js";
+import {
+  deleteSessionSafely,
+  formatSessionError,
+  isAbortError,
+  isContextOverflowError,
+} from "../session-client.js";
 import {
   CHORUS_ROLES,
   CHORUS_CURATOR,
@@ -65,34 +71,13 @@ function clamp(n: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, n));
 }
 
-async function deleteSessionSafely(
-  client: OpencodeClient,
-  id: string,
-): Promise<void> {
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      const res = await client.session.delete({ path: { id } });
-      if (!res.error) return;
-      if (attempt === 3) {
-        console.error(`[chorus] FAILED to delete session ${id} after 3 attempts: ${JSON.stringify(res.error)}`);
-      }
-    } catch (e) {
-      if (attempt === 3) {
-        console.error(`[chorus] FAILED to delete session ${id}: ${e instanceof Error ? e.message : String(e)}`);
-      }
-    }
-    await new Promise((r) => setTimeout(r, 400 * attempt));
-  }
-}
-
 // ── Spawn one brainstormer ─────────────────────────────────────────────────
 
 async function spawnBrainstormer(
-  client: OpencodeClient,
+  client: SessionClient,
   role: { name: string; label: string },
   prompt: string,
   config: ChorusConfig,
-  directory: string,
   poolSessionId?: string,
   abortSignal?: AbortSignal,
 ): Promise<IdeaResponse> {
@@ -108,51 +93,37 @@ async function spawnBrainstormer(
       let sessionId: string | undefined = poolSessionId;
       let createdHere = false;
       if (!sessionId) {
-        const createResult = await client.session.create({ query: { directory } });
-        if (createResult.error) {
-          lastError = `create: ${JSON.stringify(createResult.error)}`;
+        try {
+          sessionId = await client.createSession();
+          createdHere = true;
+        } catch (e) {
+          lastError = `create: ${e instanceof Error ? e.message : String(e)}`;
           continue;
         }
-        sessionId = createResult.data.id;
-        createdHere = true;
       }
 
       try {
         const promptResult = await withTimeout(
-          client.session.prompt({
-            path: { id: sessionId },
-            body: {
-              agent: role.name,
-              parts: [{ type: "text", text: effectivePrompt }],
-            },
+          client.promptAgent({
+            sessionId,
+            agent: role.name,
+            prompt: effectivePrompt,
           }),
           config.perAgentTimeout,
           "brainstormer prompt",
         );
 
         if (promptResult.error) {
-          lastError = `prompt: ${JSON.stringify(promptResult.error)}`;
-          if (/abort|cancel|interrupt/i.test(lastError)) break;
+          lastError = formatSessionError(promptResult.error);
+          if (isContextOverflowError(promptResult.error)) break;
+          if (isAbortError(lastError)) break;
           continue;
         }
 
-        const { info, parts } = promptResult.data;
-
-        if (info.error) {
-          lastError = info.error.name ?? "message_error";
-          if ((info.error.name as string) === "context_overflow") break;
-          if (/abort|cancel|interrupt/i.test(lastError)) break;
-          continue;
-        }
-
-        const text = (parts as Array<{ type: string; text?: string }>)
-          .filter((p) => p.type === "text")
-          .map((p) => p.text ?? "")
-          .join("");
-
+        const text = promptResult.text;
         const tokens = {
-          input: info.tokens?.input ?? estimateTokens(effectivePrompt),
-          output: info.tokens?.output ?? estimateTokens(text),
+          input: promptResult.tokens?.input ?? estimateTokens(effectivePrompt),
+          output: promptResult.tokens?.output ?? estimateTokens(text),
         };
 
         if (tokens.output < config.debaterMinTokens) {
@@ -163,12 +134,12 @@ async function spawnBrainstormer(
         return { agentName: role.name, label: role.label, text, tokens, error: null };
       } finally {
         if (createdHere) {
-          await deleteSessionSafely(client, sessionId);
+          await deleteSessionSafely(client, sessionId, "chorus");
         }
       }
     } catch (e) {
       lastError = e instanceof Error ? e.message : String(e);
-      if (/abort|cancel|interrupt/i.test(lastError)) break;
+      if (isAbortError(lastError)) break;
     }
   }
 
@@ -186,51 +157,41 @@ async function spawnBrainstormer(
 let curationFailure: string | null = null;
 
 async function callCurator(
-  client: OpencodeClient,
+  client: SessionClient,
   config: ChorusConfig,
   prompt: string,
-  directory: string,
   poolSessionId?: string,
 ): Promise<CurationOutput | null> {
   try {
     let sessionId: string | undefined = poolSessionId;
     let createdHere = false;
     if (!sessionId) {
-      const createResult = await client.session.create({ query: { directory } });
-      if (createResult.error) {
-        curationFailure = `create: ${JSON.stringify(createResult.error).slice(0, 200)}`;
+      try {
+        sessionId = await client.createSession();
+        createdHere = true;
+      } catch (e) {
+        curationFailure = `create: ${(e instanceof Error ? e.message : String(e)).slice(0, 200)}`;
         return null;
       }
-      sessionId = createResult.data.id;
-      createdHere = true;
     }
 
     try {
       const promptResult = await withTimeout(
-        client.session.prompt({
-          path: { id: sessionId },
-          body: {
-            agent: CHORUS_CURATOR.name,
-            parts: [{ type: "text", text: prompt }],
-          },
+        client.promptAgent({
+          sessionId,
+          agent: CHORUS_CURATOR.name,
+          prompt,
         }),
         config.perAgentTimeout,
         "curator curation",
       );
 
       if (promptResult.error) {
-        curationFailure = `provider error: ${JSON.stringify(promptResult.error).slice(0, 300)}`;
-        return null;
-      }
-      if (promptResult.data.info.error) {
-        curationFailure = `message error: ${promptResult.data.info.error.name ?? "unknown"}`;
+        curationFailure = formatSessionError(promptResult.error).slice(0, 300);
         return null;
       }
 
-      const text = (promptResult.data.parts as Array<{ type: string; text?: string }>)
-        .filter((p) => p.type === "text")
-        .map((p) => p.text ?? "")
-        .join("");
+      const text = promptResult.text;
 
       if (!text.trim()) {
         curationFailure = "empty response (model returned no text)";
@@ -258,7 +219,7 @@ async function callCurator(
       };
     } finally {
       if (createdHere) {
-        await deleteSessionSafely(client, sessionId);
+        await deleteSessionSafely(client, sessionId, "chorus");
       }
     }
   } catch {
@@ -290,10 +251,9 @@ function heuristicCuration(ctx: { round: number; responses: IdeaResponse[] }): C
 // ── Round loop ─────────────────────────────────────────────────────────────
 
 export async function runChorus(
-  client: OpencodeClient,
+  client: SessionClient,
   query: string,
   config: ChorusConfig,
-  directory: string,
   abortSignal?: AbortSignal,
 ): Promise<ChorusResult> {
   const session = createChorusSession(query);
@@ -307,7 +267,7 @@ export async function runChorus(
     abortFlag.value = true;
     if (session.status === "deliberating") session.status = "aborted";
     for (const id of ownedSessions) {
-      try { void client.session.abort({ path: { id } }).catch(() => {}); } catch { /* best-effort */ }
+      try { void client.abortSession(id).catch(() => {}); } catch { /* best-effort */ }
     }
   };
   if (abortSignal) {
@@ -319,19 +279,15 @@ export async function runChorus(
     // Create the session pool (one per brainstormer + curator)
     for (const role of CHORUS_ROLES) {
       try {
-        const res = await client.session.create({ query: { directory } });
-        if (res.data?.id) {
-          sessionPool[role.name] = res.data.id;
-          ownedSessions.push(res.data.id);
-        }
+        const id = await client.createSession();
+        sessionPool[role.name] = id;
+        ownedSessions.push(id);
       } catch { /* best-effort */ }
     }
     try {
-      const res = await client.session.create({ query: { directory } });
-      if (res.data?.id) {
-        sessionPool[CHORUS_CURATOR.name] = res.data.id;
-        ownedSessions.push(res.data.id);
-      }
+      const id = await client.createSession();
+      sessionPool[CHORUS_CURATOR.name] = id;
+      ownedSessions.push(id);
     } catch { /* best-effort */ }
 
     const sessionTokens = new Map<string, number>();
@@ -369,7 +325,6 @@ export async function runChorus(
             role,
             prompt,
             config,
-            directory,
             sessionPool[role.name],
             abortSignal,
           );
@@ -423,10 +378,10 @@ export async function runChorus(
         .replaceAll("{{roundTranscript}}", transcript)
         .replaceAll("{{maxRoundsRule}}", criticMaxRoundsRule(config.hideRoundLimit || config.maxRounds === null));
 
-      let curation = await callCurator(client, config, curationPrompt, directory, sessionPool[CHORUS_CURATOR.name]);
+      let curation = await callCurator(client, config, curationPrompt, sessionPool[CHORUS_CURATOR.name]);
       if (!curation && !abortFlag.value) {
         const retryPrompt = `${curationPrompt}\n\n---\nREMINDER: Respond with VALID JSON ONLY matching the schema from your system prompt.`;
-        curation = await callCurator(client, config, retryPrompt, directory, sessionPool[CHORUS_CURATOR.name]);
+        curation = await callCurator(client, config, retryPrompt, sessionPool[CHORUS_CURATOR.name]);
       }
       if (!curation) {
         if (abortFlag.value) {
@@ -520,21 +475,16 @@ export async function runChorus(
       if (curatorSession) {
         try {
           const res = await withTimeout(
-            client.session.prompt({
-              path: { id: curatorSession },
-              body: {
-                agent: CHORUS_CURATOR.name,
-                parts: [{ type: "text", text: harvestPrompt }],
-              },
+            client.promptAgent({
+              sessionId: curatorSession,
+              agent: CHORUS_CURATOR.name,
+              prompt: harvestPrompt,
             }),
             config.perAgentTimeout,
             "curator harvest",
           );
-          if (!res.error && !res.data.info.error) {
-            harvestText = (res.data.parts as Array<{ type: string; text?: string }>)
-              .filter((p) => p.type === "text")
-              .map((p) => p.text ?? "")
-              .join("");
+          if (!res.error) {
+            harvestText = res.text;
           }
         } catch { /* fall through */ }
       }
@@ -569,7 +519,7 @@ export async function runChorus(
     return { session, harvest, elapsedMs: Date.now() - session.startTime };
   } finally {
     for (const id of ownedSessions) {
-      await deleteSessionSafely(client, id);
+      await deleteSessionSafely(client, id, "chorus");
     }
   }
 }
@@ -577,10 +527,9 @@ export async function runChorus(
 // ── Tool handler ───────────────────────────────────────────────────────────
 
 export async function handleChorus(
-  client: OpencodeClient,
+  client: SessionClient,
   config: ChorusConfig,
   args: ChorusArgs,
-  directory: string,
   abortSignal?: AbortSignal,
 ): Promise<string> {
   const effectiveConfig: ChorusConfig = { ...config };
@@ -591,7 +540,7 @@ export async function handleChorus(
   const startNote = `[chorus] Brainstorming: "${args.query.slice(0, 100)}${args.query.length > 100 ? "…" : ""}"\n`;
 
   try {
-    const result = await runChorus(client, args.query, effectiveConfig, directory, abortSignal);
+    const result = await runChorus(client, args.query, effectiveConfig, abortSignal);
     return `${startNote}${result.harvest}`;
   } catch (e: unknown) {
     const error = e instanceof Error ? e.message : String(e);

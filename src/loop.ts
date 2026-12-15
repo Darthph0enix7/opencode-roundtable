@@ -1,10 +1,10 @@
 // opencode-roundtable — Debate loop state machine
 
-import type { OpencodeClient } from "@opencode-ai/sdk";
 import type { RoundtableConfig, DebateState, RoundRecord } from "./types.js";
 import { createDebateState, DEBATERS, evaluateStopping, SAFETY_CAP_ROUNDS } from "./types.js";
 import { runRound } from "./round.js";
 import { scoreRound, synthesize } from "./critic.js";
+import { deleteSessionSafely, isAbortError, type SessionClient } from "./session-client.js";
 
 export interface LoopResult {
   state: DebateState;
@@ -12,37 +12,10 @@ export interface LoopResult {
   elapsedMs: number;
 }
 
-/**
- * Delete a session robustly. On abort the session store may still be flushing
- * the interrupted generation — the first delete can fail with the session
- * still listed. Retry a few times with backoff and log the final failure so
- * broken leftover sessions stop happening silently.
- */
-async function deleteSessionSafely(
-  client: OpencodeClient,
-  id: string,
-): Promise<void> {
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      const res = await client.session.delete({ path: { id } });
-      if (!res.error) return;
-      if (attempt === 3) {
-        console.error(`[roundtable] FAILED to delete session ${id} after 3 attempts: ${JSON.stringify(res.error)}\n`);
-      }
-    } catch (e) {
-      if (attempt === 3) {
-        console.error(`[roundtable] FAILED to delete session ${id}: ${e instanceof Error ? e.message : String(e)}\n`);
-      }
-    }
-    await new Promise((r) => setTimeout(r, 400 * attempt));
-  }
-}
-
 export async function runLoop(
-  client: OpencodeClient,
+  client: SessionClient,
   query: string,
   config: RoundtableConfig,
-  directory: string,
   abortSignal?: AbortSignal,
 ): Promise<LoopResult> {
   const state = createDebateState(query, config);
@@ -74,7 +47,7 @@ export async function runLoop(
     abortFlag.value = true;
     if (state.status === "deliberating") state.status = "aborted";
     for (const id of ownedSessions) {
-      try { void client.session.abort({ path: { id } }).catch(() => {}); } catch { /* best-effort */ }
+      try { void client.abortSession(id).catch(() => {}); } catch { /* best-effort */ }
     }
   };
   if (abortSignal) {
@@ -88,38 +61,33 @@ export async function runLoop(
   try {
     for (const def of DEBATERS) {
       try {
-        const res = await client.session.create({ query: { directory } });
-        if (res.data?.id) {
-          sessionPool[def.name] = res.data.id;
-          ownedSessions.push(res.data.id);
-        }
+        const id = await client.createSession();
+        sessionPool[def.name] = id;
+        ownedSessions.push(id);
       } catch { /* pool creation is best-effort; degrade to per-round sessions */ }
     }
     try {
-      const res = await client.session.create({ query: { directory } });
-      if (res.data?.id) {
-        sessionPool["critic"] = res.data.id;
-        ownedSessions.push(res.data.id);
-      }
+      const id = await client.createSession();
+      sessionPool["critic"] = id;
+      ownedSessions.push(id);
     } catch { /* best-effort */ }
   } catch { /* best-effort */ }
 
   try {
-    return await runDebateWithPool(client, query, config, directory, state, sessionPool, abortSignal, abortFlag);
+    return await runDebateWithPool(client, query, config, state, sessionPool, abortSignal, abortFlag);
   } finally {
     // Always clean up pool sessions — the debate ended, was cancelled, or
     // threw. Never leak sessions into the server.
     for (const id of ownedSessions) {
-      await deleteSessionSafely(client, id);
+      await deleteSessionSafely(client, id, "roundtable");
     }
   }
 }
 
 async function runDebateWithPool(
-  client: OpencodeClient,
+  client: SessionClient,
   query: string,
   config: RoundtableConfig,
-  directory: string,
   state: DebateState,
   sessionPool: Record<string, string>,
   abortSignal?: AbortSignal,
@@ -144,7 +112,6 @@ async function runDebateWithPool(
       round: state.round,
       config: state.config,
       runningBrief: state.runningBrief,
-      directory,
       lastRoundResponses: state.rounds.length > 0
         ? state.rounds[state.rounds.length - 1].responses
         : null,
@@ -157,7 +124,7 @@ async function runDebateWithPool(
     // cancelled → native abort propagation), stop immediately and skip the
     // expensive synthesis. The finally block cleans up the pool.
     const aborts = responses.filter(r =>
-      r.error && /abort|cancel|interrupt/i.test(r.error)
+      r.error && isAbortError(r.error)
     ).length;
     if (abortFlag?.value) {
       // Abort arrived while the debaters were answering — the responses may
@@ -220,7 +187,6 @@ async function runDebateWithPool(
       maxRounds: config.maxRounds ?? SAFETY_CAP_ROUNDS,
       consensusHistory: state.consensusHistory,
       responses,
-      directory,
     }, sessionPool["critic"]);
 
     roundRecord.critic = criticResult;
@@ -309,7 +275,6 @@ async function runDebateWithPool(
     fullTranscript,
     debaterModels,
     criticModel,
-    directory,
   }, sessionPool["critic"]);
 
   return { state, synthesis, elapsedMs: Date.now() - state.startTime };

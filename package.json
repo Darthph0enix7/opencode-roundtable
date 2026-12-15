@@ -1,7 +1,7 @@
 {
   "name": "opencode-roundtable",
-  "version": "0.3.1",
-  "description": "Multi-agent roundtable debate plugin for OpenCode. Real cross-examination, quality-gated consensus, and dissent tracking.",
+  "version": "0.4.0",
+  "description": "Multi-agent roundtable debate and Chorus brainstorming plugin for OpenCode 1.x and 2.x. Real cross-examination, quality-gated consensus, and dissent tracking.",
   "type": "module",
   "main": "dist/index.js",
   "exports": {
@@ -18,8 +18,9 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "bun build src/index.ts --outdir dist --target node --format esm --external @opencode-ai/plugin --external @opencode-ai/sdk",
+    "build": "bun build src/index.ts --outdir dist --target node --format esm --external @opencode-ai/plugin --external @opencode-ai/sdk --external @opencode/plugin",
     "typecheck": "tsc --noEmit",
+    "test": "bun test",
     "dev": "bun run build --watch"
   },
   "keywords": [
@@ -43,6 +44,8 @@
     "@opencode-ai/sdk": "^1.2.15"
   },
   "devDependencies": {
+    "@opencode/plugin": "2.5.1",
+    "@types/bun": "^1.4.5",
     "typescript": "^5.8.0"
   }
 }

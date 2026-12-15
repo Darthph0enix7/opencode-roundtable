@@ -1,6 +1,6 @@
 // opencode-roundtable — Shared types, debate state, configuration, and helpers
 
-import type { PluginInput, PluginOptions } from "@opencode-ai/plugin";
+export type PluginOptions = Record<string, unknown>;
 
 // ── Config ──────────────────────────────────────────────────────────────────
 
@@ -115,7 +115,7 @@ export function loadConfig(raw?: PluginOptions): RoundtableConfig {
     // maxRounds: undefined silently disables the cap AND leaks "undefined"
     // into prompt rendering via " of undefined").
     if (key in opts && opts[key] !== undefined) {
-      (merged as Record<string, unknown>)[key] = opts[key];
+      (merged as unknown as Record<string, unknown>)[key] = opts[key];
     }
   }
   // Apply mode preset on top (user values override preset, preset overrides defaults)
@@ -124,7 +124,7 @@ export function loadConfig(raw?: PluginOptions): RoundtableConfig {
     for (const key of Object.keys(preset) as (keyof RoundtableConfig)[]) {
       // Only override if user didn't explicitly set this key
       if (!(key in opts) && preset[key] !== undefined) {
-        (merged as Record<string, unknown>)[key] = preset[key];
+        (merged as unknown as Record<string, unknown>)[key] = preset[key];
       }
     }
   }
@@ -305,4 +305,4 @@ export function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise
 
 /** Plugin metadata */
 export const PLUGIN_ID = "opencode-roundtable";
-export const PLUGIN_VERSION = "0.3.0";
+export const PLUGIN_VERSION = "0.4.0";
