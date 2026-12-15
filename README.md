@@ -1,6 +1,6 @@
 # opencode-roundtable
 
-**Multi-agent debate AND brainstorming plugin for OpenCode.**
+**Multi-agent debate AND brainstorming plugin for OpenCode 1.x and 2.x.**
 
 Two tools, one battle-tested engine:
 
@@ -20,12 +20,26 @@ The result is a council decision that **says plainly where it disagrees with its
 
 ## Installation
 
-```bash
-# The plugin is published at https://www.npmjs.com/package/opencode-roundtable
-# Add it to OpenCode's plugin array:
+The plugin is published at https://www.npmjs.com/package/opencode-roundtable and
+supports both OpenCode 1.x and OpenCode 2.x from one package.
+
+### OpenCode 2.x
+
+Add the package to the `plugins` array in `~/.config/opencode/opencode.jsonc`:
+
+```jsonc
+{
+  "plugins": [
+    "opencode-roundtable"                  // zero-config
+    // OR with options:
+    // { "package": "opencode-roundtable", "options": { "mode": "light" } }
+  ]
+}
 ```
 
-In `~/.config/opencode/opencode.jsonc`:
+### OpenCode 1.x
+
+Add the package to the `plugin` array in `~/.config/opencode/opencode.jsonc`:
 
 ```jsonc
 {
@@ -37,7 +51,10 @@ In `~/.config/opencode/opencode.jsonc`:
 }
 ```
 
-Then assign models per agent in OpenChamber settings (or let them inherit your session default).
+OpenCode 1.x needs to be 1.18.29 or newer for the shared object entrypoint; use
+an older plugin release on older 1.x versions.
+
+Then assign models per agent in OpenChamber settings (or let them inherit your session default). In OpenCode 2.x, set `agents.<id>.model` in `opencode.jsonc`.
 
 ## Usage
 
@@ -87,15 +104,29 @@ Themes (grouped, with who proposed + who built on each), Top Gems (clustered acr
 
 All configuration is optional. Without arguments, the plugin uses sensible defaults inherited from the `standard` mode.
 
-Pass options as the second tuple element in the plugin array:
+Pass options as the second tuple element in the OpenCode 1.x plugin array, or as
+`options` on the OpenCode 2.x plugin object:
 
 ```jsonc
+// OpenCode 1.x
 "plugin": [
   ["opencode-roundtable", {
     "mode": "heavy",
     "maxRounds": 7,
     "consensusThreshold": 0.90
   }]
+]
+
+// OpenCode 2.x
+"plugins": [
+  {
+    "package": "opencode-roundtable",
+    "options": {
+      "mode": "heavy",
+      "maxRounds": 7,
+      "consensusThreshold": 0.90
+    }
+  }
 ]
 ```
 
@@ -175,6 +206,14 @@ By default, all three debaters and the critic get **read-only research tools**:
 | `websearch` | run web search (no-op if not installed) | ❌ |
 | `task` | delegate to other installed subagents for deeper research | ❌ |
 | `write`, `edit`, `bash` | **disabled by default** — would trigger permission prompts | — |
+
+In OpenCode 2.x, the same policy is expressed as ordered `permissions` rules on
+the generated agents: `read`, `glob`, `grep`, `webfetch`, `websearch`, `subagent`,
+and `external_directory` are allowed; `edit`, `shell`, and other actions are denied.
+`.env` reads still ask. The same `enableDebaterTools`, `enableCriticTools`, and
+`enableChorusTools` options deny all actions for the relevant agents when set to
+`false`. User-configured per-agent permissions are appended after the plugin's rules
+and win.
 
 **The permission-prompt tradeoff:** `bash`, `write`, `edit` are intentionally disabled. In OpenCode, these trigger a permission prompt on every invocation, which would break the fire-and-forget debate UX (you'd come back to a debate waiting for 5+ approval clicks). The research surface is read-only — it can still verify claims, fetch docs, run web searches, and delegate to subagents for deeper investigation, all without permission prompts.
 
@@ -273,20 +312,27 @@ Useful for tuning thresholds and understanding why a debate stopped early.
 
 ## Architecture
 
-7 source files, ~700 LOC TypeScript:
-
 ```
 src/
-├── index.ts          # v2 plugin entry: exports { id, server }
-├── types.ts          # shared types, debate state, config, stopping conditions
-├── prompts.ts        # all system prompts (5 roles) + round/synthesis instructions
-├── round.ts          # spawn debaters via @opencode-ai/sdk, retry on failure
-├── critic.ts         # JSON scoring + heuristic fallback + final synthesis
-├── loop.ts           # debate state machine
-└── roundtable.ts     # tool handler + result formatting
+├── index.ts             # dual entry: default exports { id, server, setup }
+├── v1.ts                # OpenCode 1.x server hooks: tools, agents, config
+├── v2.ts                # OpenCode 2.x setup: tool + agent transforms
+├── v1-adapter.ts        # @opencode-ai/sdk → SessionClient
+├── v2-adapter.ts        # OpenCode 2.x ctx.session → SessionClient
+├── session-client.ts    # shared session contract, errors, safe delete
+├── agents.ts            # shared agent definitions (roles + system prompts)
+├── permissions.ts       # OpenCode 2.x ordered permission rules
+├── tool-definitions.ts  # shared tool descriptions + V2 JSON Schema inputs
+├── types.ts             # shared types, debate state, config, stopping conditions
+├── prompts.ts           # roundtable system prompts + round/synthesis instructions
+├── round.ts             # spawn debaters via SessionClient, retry on failure
+├── critic.ts            # JSON scoring + heuristic fallback + final synthesis
+├── loop.ts              # debate state machine
+├── roundtable.ts        # tool handler + result formatting
+└── chorus/              # Chorus brainstorming engine, types, prompts
 ```
 
-Plays by the v2 OpenCode plugin contract: `default export = { id, server }`, server returns `{ tool, config }`. Each agent's full system prompt is set in the `config` hook so OpenCode prepends it as the actual `system` message at inference time — runtime spawning only sends round-specific user messages.
+One default export supports both plugin APIs. OpenCode 1.x calls `server(input, options)` and receives the hooks object with `{ tool, agent, config }`; the `config` hook merges the subagents and each agent's full system prompt is set as its `prompt`. OpenCode 2.x calls `setup(ctx)`, registers tools via `ctx.tool.transform` and subagents via `ctx.agent.transform`, and sets each agent's `system` prompt and `permissions`. The engine itself is shared: both entries adapt their session API to the same typed `SessionClient`, and runtime spawning only sends round-specific user messages.
 
 State is **in-memory only** — no disk persistence. Debates are scoped to the calling session. Each debate uses a **persistent session pool** (one session per debater + critic, reused across rounds so participants remember their own arguments); all sessions are deleted in a `finally` block when the debate ends, is cancelled, or throws.
 
@@ -326,13 +372,9 @@ are deleted when the debate finishes, is aborted, or throws.
 git clone https://github.com/Darthph0enix7/opencode-roundtable.git
 cd opencode-roundtable
 bun install
-bun run build         # → dist/index.js (single file, ~430KB with zod bundled)
-
-# For local testing, install from your checkout:
-npm install -g .
-
-# Then add to opencode.jsonc plugin array:
-"opencode-roundtable"   # works because npm install creates a global symlink
+bun run build         # → dist/index.js (single file)
+bun run typecheck
+bun test               # config, engine, V1/V2 adapters, dual entry
 
 # Versioning + publishing:
 npm version patch

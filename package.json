@@ -1,7 +1,7 @@
 {
   "name": "opencode-roundtable",
-  "version": "0.3.1",
-  "description": "Multi-agent roundtable debate plugin for OpenCode. Real cross-examination, quality-gated consensus, and dissent tracking.",
+  "version": "0.4.0",
+  "description": "Multi-agent roundtable debate and Chorus brainstorming plugin for OpenCode 1.x and 2.x. Real cross-examination, quality-gated consensus, and dissent tracking.",
   "type": "module",
   "main": "dist/index.js",
   "exports": {
