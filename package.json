@@ -18,7 +18,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "bun build src/index.ts --outdir dist --target node --format esm --external @opencode-ai/plugin --external @opencode-ai/sdk",
+    "build": "bun build src/index.ts --outdir dist --target node --format esm --external @opencode-ai/plugin --external @opencode-ai/sdk --external @opencode/plugin",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "dev": "bun run build --watch"
